@@ -69,10 +69,27 @@ async fn save_record(headers:HeaderMap,Json(input):Json<RecordInput>)->Result<Js
  Ok(Json(json!({"saved":true,"completed":completed,"total":7,"percentage":completed as f64/7.0*100.0})))
 }
 
+#[derive(Deserialize)]
+struct AnalyticsInput { day:String, weekly:Vec<String> }
+async fn analytics(headers:HeaderMap,Json(input):Json<AnalyticsInput>)->Result<Json<Value>,StatusCode>{
+ let (uid,token)=identity(&headers).await?;
+ if input.day.len()!=10||!input.day.is_ascii()||input.weekly.len()!=7{return Err(StatusCode::BAD_REQUEST)}
+ let raw=firestore(&token,&format!("users/{uid}/days")).await?;
+ let mut scores=std::collections::BTreeMap::new();
+ if let Some(docs)=raw["documents"].as_array(){for doc in docs{
+ if let (Some(name),Some(tasks))=(doc["name"].as_str(),doc["fields"]["tasks"]["arrayValue"]["values"].as_array()){
+ if tasks.len()==7&&tasks.iter().all(|v|v["booleanValue"].is_boolean()){
+ scores.insert(name.rsplit('/').next().unwrap_or("").to_owned(),tasks.iter().filter(|v|v["booleanValue"]==true).count() as f64/7.0*100.0);
+ }
+ }
+ }}
+ let avg=|values:Vec<f64>|if values.is_empty(){None}else{Some(values.iter().sum::<f64>()/values.len() as f64)};
+ Ok(Json(json!({"daily":scores.get(&input.day),"weekly":avg(input.weekly.iter().filter_map(|d|scores.get(d).copied()).collect()),"monthly":avg(scores.iter().filter(|(d,_)|d.starts_with(&input.day[..7])).map(|(_,v)|*v).collect()),"daysLogged":scores.len(),"perfectDays":scores.values().filter(|v|**v==100.0).count()})))
+}
 #[tokio::main]
 async fn main(){
  let cors=CorsLayer::new().allow_origin(HeaderValue::from_static("https://logesh-progress.github.io")).allow_methods([Method::GET,Method::POST]).allow_headers([header::AUTHORIZATION,header::CONTENT_TYPE]);
- let app=Router::new().route("/health",get(health)).route("/api/score",post(score)).route("/api/records",get(records).post(save_record)).route("/api/admin/reports",get(admin)).layer(cors);
+ let app=Router::new().route("/health",get(health)).route("/api/score",post(score)).route("/api/records",get(records).post(save_record)).route("/api/admin/reports",get(admin)).route("/api/analytics",post(analytics)).layer(cors);
  let port=std::env::var("PORT").unwrap_or_else(|_|"10000".into());
  let listener=tokio::net::TcpListener::bind(format!("0.0.0.0:{port}")).await.unwrap();
  axum::serve(listener,app).await.unwrap();
