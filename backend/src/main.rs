@@ -50,10 +50,29 @@ async fn admin(headers:HeaderMap)->Result<Json<Value>,StatusCode>{
  Ok(Json(firestore(&token,"sharedReports").await?))
 }
 
+
+#[derive(Deserialize)]
+struct RecordInput { day:String,tasks:[bool;7],notes:String }
+async fn save_record(headers:HeaderMap,Json(input):Json<RecordInput>)->Result<Json<Value>,StatusCode>{
+ let (uid,token)=identity(&headers).await?;
+ let b=input.day.as_bytes();
+ if b.len()!=10 || b[4]!=b'-' || b[7]!=b'-' || !b.iter().enumerate().all(|(i,c)|i==4||i==7||c.is_ascii_digit()) || input.notes.len()>100000 {return Err(StatusCode::BAD_REQUEST)}
+ let month=input.day[5..7].parse::<u32>().unwrap_or(0);
+ let day=input.day[8..10].parse::<u32>().unwrap_or(0);
+ let year=input.day[..4].parse::<u32>().unwrap_or(0);
+ let max=match month{1|3|5|7|8|10|12=>31,4|6|9|11=>30,2=>if year%4==0&&(year%100!=0||year%400==0){29}else{28},_=>0};
+ if year==0||day==0||day>max{return Err(StatusCode::BAD_REQUEST)}
+ let values:Vec<Value>=input.tasks.iter().map(|v|json!({"booleanValue":v})).collect();
+ let response=reqwest::Client::new().patch(format!("https://firestore.googleapis.com/v1/projects/activity-hq/databases/(default)/documents/users/{uid}/days/{}",input.day)).bearer_auth(token).json(&json!({"fields":{"tasks":{"arrayValue":{"values":values}},"notes":{"stringValue":input.notes}}})).send().await.map_err(|_|StatusCode::BAD_GATEWAY)?;
+ if !response.status().is_success(){return Err(if response.status().as_u16()==403{StatusCode::FORBIDDEN}else{StatusCode::BAD_GATEWAY})}
+ let completed=input.tasks.iter().filter(|&&v|v).count();
+ Ok(Json(json!({"saved":true,"completed":completed,"total":7,"percentage":completed as f64/7.0*100.0})))
+}
+
 #[tokio::main]
 async fn main(){
  let cors=CorsLayer::new().allow_origin(HeaderValue::from_static("https://logesh-progress.github.io")).allow_methods([Method::GET,Method::POST]).allow_headers([header::AUTHORIZATION,header::CONTENT_TYPE]);
- let app=Router::new().route("/health",get(health)).route("/api/score",post(score)).route("/api/records",get(records)).route("/api/admin/reports",get(admin)).layer(cors);
+ let app=Router::new().route("/health",get(health)).route("/api/score",post(score)).route("/api/records",get(records).post(save_record)).route("/api/admin/reports",get(admin)).layer(cors);
  let port=std::env::var("PORT").unwrap_or_else(|_|"10000".into());
  let listener=tokio::net::TcpListener::bind(format!("0.0.0.0:{port}")).await.unwrap();
  axum::serve(listener,app).await.unwrap();
