@@ -86,10 +86,31 @@ async fn analytics(headers:HeaderMap,Json(input):Json<AnalyticsInput>)->Result<J
  let avg=|values:Vec<f64>|if values.is_empty(){None}else{Some(values.iter().sum::<f64>()/values.len() as f64)};
  Ok(Json(json!({"daily":scores.get(&input.day),"weekly":avg(input.weekly.iter().filter_map(|d|scores.get(d).copied()).collect()),"monthly":avg(scores.iter().filter(|(d,_)|d.starts_with(&input.day[..7])).map(|(_,v)|*v).collect()),"daysLogged":scores.len(),"perfectDays":scores.values().filter(|v|**v==100.0).count()})))
 }
+
+#[derive(Deserialize)]
+struct PrivacyInput { choice:String }
+async fn privacy(headers:HeaderMap)->Result<Json<Value>,StatusCode>{
+ let (uid,token)=identity(&headers).await?;
+ let response=reqwest::Client::new().get(format!("https://firestore.googleapis.com/v1/projects/activity-hq/databases/(default)/documents/users/{uid}/settings/privacy")).bearer_auth(token).send().await.map_err(|_|StatusCode::BAD_GATEWAY)?;
+ if response.status().as_u16()==404{return Ok(Json(json!({"choice":"pending"})))}
+ if !response.status().is_success(){return Err(StatusCode::BAD_GATEWAY)}
+ let v:Value=response.json().await.map_err(|_|StatusCode::BAD_GATEWAY)?;
+ Ok(Json(json!({"choice":v["fields"]["choice"]["stringValue"].as_str().unwrap_or("pending")})))
+}
+async fn set_privacy(headers:HeaderMap,Json(input):Json<PrivacyInput>)->Result<Json<Value>,StatusCode>{
+ let (uid,token)=identity(&headers).await?;
+ if !matches!(input.choice.as_str(),"private"|"pending"){return Err(StatusCode::BAD_REQUEST)}
+ let root="projects/activity-hq/databases/(default)/documents";
+ let writes=json!([{"update":{"name":format!("{root}/users/{uid}/settings/privacy"),"fields":{"choice":{"stringValue":input.choice},"version":{"integerValue":"1"}}}},{"delete":format!("{root}/sharedReports/{uid}")}]);
+ let response=reqwest::Client::new().post(format!("https://firestore.googleapis.com/v1/{root}:commit")).bearer_auth(token).json(&json!({"writes":writes})).send().await.map_err(|_|StatusCode::BAD_GATEWAY)?;
+ if !response.status().is_success(){return Err(StatusCode::BAD_GATEWAY)}
+ Ok(Json(json!({"choice":input.choice})))
+}
+
 #[tokio::main]
 async fn main(){
  let cors=CorsLayer::new().allow_origin(HeaderValue::from_static("https://logesh-progress.github.io")).allow_methods([Method::GET,Method::POST]).allow_headers([header::AUTHORIZATION,header::CONTENT_TYPE]);
- let app=Router::new().route("/health",get(health)).route("/api/score",post(score)).route("/api/records",get(records).post(save_record)).route("/api/admin/reports",get(admin)).route("/api/analytics",post(analytics)).layer(cors);
+ let app=Router::new().route("/health",get(health)).route("/api/score",post(score)).route("/api/records",get(records).post(save_record)).route("/api/admin/reports",get(admin)).route("/api/analytics",post(analytics)).route("/api/privacy",get(privacy).post(set_privacy)).layer(cors);
  let port=std::env::var("PORT").unwrap_or_else(|_|"10000".into());
  let listener=tokio::net::TcpListener::bind(format!("0.0.0.0:{port}")).await.unwrap();
  axum::serve(listener,app).await.unwrap();
