@@ -93,14 +93,15 @@ onAuthStateChanged(auth,u=>{
   }catch{/* The existing dashboard computes the same metrics from saved records. */}
  };
  async function load(){
+  const privacyRequest=api('privacy').then(value=>({value}),error=>({error}));
   const r=await api('records');
   if(!active())return;
   records=Object.fromEntries(r.documents.map(decode));ready=true;
   $('migrate').hidden=!Object.keys(localRecords()).length;
   if(!dirty){render();restorePending()}else metrics();
-  let p;try{p=await api('privacy')}catch(e){if(active()){$('shareStatus').textContent='Privacy sync failed: '+e.message;cloud('Records loaded · privacy sync pending: '+e.message);$('retryCloud').hidden=false;lastRefresh=Date.now()}return}
+  let p;try{const outcome=await privacyRequest;if(outcome.error)throw outcome.error;p=outcome.value}catch(e){if(active()){$('shareStatus').textContent='Privacy sync failed: '+e.message;cloud('Records loaded · privacy sync pending: '+e.message);$('retryCloud').hidden=false;lastRefresh=Date.now()}return}
   if(!active())return;
-  if(!lastRefresh)checkMetrics();
+  // Dashboard already computes metrics from the loaded records.
   if(!shareLoaded||!lastRefresh||decision!==(p.choice==='pending'?null:p.choice))setChoice(p.choice);
   cloud('Signed in · cloud connected');$('retryCloud').hidden=true;lastRefresh=Date.now();
   const key=todayKey()+JSON.stringify(r.documents.map(x=>x.updateTime));
