@@ -43,7 +43,7 @@ onAuthStateChanged(auth,u=>{
  refresh=()=>{};checkMetrics=()=>{};
  decision=null;ready=shareLoaded=shareBusy=dirty=false;
  $('privacyToggle').hidden=true;privacyPanel(false);shareButtons();
- $('adminPanel').hidden=u?.uid!==ADMIN;adminRows=[];if($('adminDirectory').open)$('adminDirectory').close();$('adminCount').textContent='—';$('adminUsers').disabled=true;$('adminSearch').value='';$('adminList').replaceChildren();$('adminStatus').textContent='';
+ $('adminPanel').hidden=u?.uid!==ADMIN;adminRows=[];$('adminRefresh').disabled=false;$('adminRefresh').textContent='Refresh reports';if($('adminDirectory').open)$('adminDirectory').close();$('adminCount').textContent='—';$('adminUsers').disabled=true;$('adminSearch').value='';$('adminList').replaceChildren();$('adminStatus').textContent='';
  $('shareStatus').textContent=u?'Loading sharing preference…':'Sign in to manage sharing.';
  $('login').hidden=!!u;$('logout').hidden=!u;$('migrate').hidden=true;
  records=u?{}:localRecords();if(!$('date').value)$('date').value=todayKey();render();
@@ -150,8 +150,10 @@ onAuthStateChanged(auth,u=>{
   }
   await load();if(active())cloud('Import finished. Local backup retained.');
  },e=>cloud('Import interrupted. Local backup retained. '+e.message));
+ let adminLoading=false;
  async function loadAdmin(){
-  if(u.uid!==ADMIN)return;
+  if(!active()||u.uid!==ADMIN||adminLoading)return;
+  adminLoading=true;$('adminRefresh').disabled=true;$('adminRefresh').textContent='Refreshing…';$('adminStatus').textContent='Fetching latest shared reports…';
   try{
    const r=await api('admin/reports');
    if(!active())return;
@@ -159,8 +161,9 @@ onAuthStateChanged(auth,u=>{
     const n=k=>Number(f[k]?.doubleValue??f[k]?.integerValue??-1);
     return {username:f.username?.stringValue??'Unnamed user',daily:n('daily'),weekly:n('weekly'),monthly:n('monthly'),updatedAt:f.updatedAt?.timestampValue};
    });
-   $('adminCount').textContent=String(adminRows.length);$('adminUsers').disabled=false;$('adminStatus').textContent='Reports updated';showAdmin();
-  }catch(e){if(active()){adminRows=[];$('adminCount').textContent='—';$('adminUsers').disabled=true;showAdmin();$('adminStatus').textContent='Access failed. '+e.message}}
+   $('adminCount').textContent=String(adminRows.length);$('adminUsers').disabled=false;$('adminStatus').textContent='Reports updated · '+new Date().toLocaleTimeString();showAdmin();
+  }catch(e){if(active()){adminRows=[];$('adminCount').textContent='—';$('adminUsers').disabled=true;showAdmin();$('adminStatus').textContent='Refresh failed. '+e.message}}
+  finally{adminLoading=false;if(active()){$('adminRefresh').disabled=false;$('adminRefresh').textContent='Refresh reports'}}
  }
  $('adminRefresh').onclick=loadAdmin;$('adminSearch').oninput=showAdmin;
  refresh();loadAdmin();
