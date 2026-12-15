@@ -4,21 +4,64 @@ use serde_json::{json,Value};
 use tower_http::cors::CorsLayer;
 #[derive(Deserialize)]
 struct Input { tasks: [bool;7] }
-async fn health()->Json<Value>{Json(json!({"status":"ok","backend":"rust-axum","version":2}))}
+async fn health()->Json<Value>{Json(json!({"status":"ok","backend":"rust-axum","version":3}))}
 async fn score(headers:HeaderMap,Json(input):Json<Input>)->Result<Json<Value>,StatusCode>{
  identity(&headers).await?;
  let completed=input.tasks.iter().filter(|&&v|v).count();
  Ok(Json(json!({"completed":completed,"total":7,"percentage":completed as f64/7.0*100.0})))
 }
 
+use std::{collections::HashMap,sync::{Mutex,OnceLock},time::Instant};
+
+struct Bucket { remaining:f64, last:Instant }
+impl Bucket {
+ fn take(&mut self,now:Instant,burst:f64,rate:f64)->bool {
+  self.remaining=(self.remaining+now.saturating_duration_since(self.last).as_secs_f64()*rate).min(burst);
+  self.last=now;
+  if self.remaining<1.0{return false}
+  self.remaining-=1.0;
+  true
+ }
+}
+// Per-process budgets. Never retain bearer tokens or trust client-supplied IP headers.
+fn limit(key:&str,burst:f64,rate:f64)->Result<(),StatusCode>{
+ static LIMITS:OnceLock<Mutex<HashMap<String,Bucket>>>=OnceLock::new();
+ let mut map=LIMITS.get_or_init(Default::default).lock().map_err(|_|StatusCode::SERVICE_UNAVAILABLE)?;
+ let now=Instant::now();
+ if map.len()>=1024{
+  map.retain(|_,b|now.duration_since(b.last).as_secs()<60);
+  if map.len()>=1024&&!map.contains_key(key){return Err(StatusCode::TOO_MANY_REQUESTS)}
+ }
+ let b=map.entry(key.to_owned()).or_insert(Bucket{remaining:burst,last:now});
+ if !b.take(now,burst,rate){return Err(StatusCode::TOO_MANY_REQUESTS)}
+ Ok(())
+}
+async fn protect(request:axum::extract::Request,next:axum::middleware::Next)->axum::response::Response{
+ use axum::response::IntoResponse;
+ static SLOTS:tokio::sync::Semaphore=tokio::sync::Semaphore::const_new(24);
+ let mut response=if request.uri().path()=="/health"{
+  next.run(request).await
+ }else if let Ok(_permit)=SLOTS.try_acquire(){
+  next.run(request).await
+ }else{StatusCode::TOO_MANY_REQUESTS.into_response()};
+ if response.status()==StatusCode::TOO_MANY_REQUESTS{
+  response.headers_mut().insert(header::RETRY_AFTER,HeaderValue::from_static("1"));
+ }
+ response.headers_mut().insert(header::CACHE_CONTROL,HeaderValue::from_static("no-store"));
+ response.headers_mut().insert("x-content-type-options",HeaderValue::from_static("nosniff"));
+ response
+}
 async fn identity(headers:&HeaderMap)->Result<(String,String,String),StatusCode>{
  let token=headers.get(header::AUTHORIZATION).and_then(|v|v.to_str().ok()).and_then(|v|v.strip_prefix("Bearer ")).ok_or(StatusCode::UNAUTHORIZED)?;
+ if token.len()>8192||token.split('.').count()!=3||token.bytes().any(|b|!b.is_ascii_alphanumeric()&&!matches!(b,b'-'|b'_'|b'.')){return Err(StatusCode::UNAUTHORIZED)}
+ limit("",60.0,20.0)?;
  let key=std::env::var("FIREBASE_API_KEY").map_err(|_|StatusCode::SERVICE_UNAVAILABLE)?;
  let response=client().post("https://identitytoolkit.googleapis.com/v1/accounts:lookup").query(&[("key",key)]).json(&json!({"idToken":token})).send().await.map_err(|_|StatusCode::BAD_GATEWAY)?;
  if !response.status().is_success(){return Err(StatusCode::UNAUTHORIZED)}
  let data:Value=response.json().await.map_err(|_|StatusCode::BAD_GATEWAY)?;
  let uid=data["users"].as_array().and_then(|a|a.first()).and_then(|u|u["localId"].as_str()).ok_or(StatusCode::UNAUTHORIZED)?;
  if uid.is_empty()||uid.len()>128||!uid.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'_'||b==b'-')||data["users"][0]["disabled"]==true {return Err(StatusCode::UNAUTHORIZED)}
+ limit(uid,30.0,3.0)?;
  Ok((uid.to_owned(),token.to_owned(),data["users"][0]["displayName"].as_str().unwrap_or("Unnamed user").to_owned()))
 }
 async fn firestore(token:&str,path:&str)->Result<Value,StatusCode>{
@@ -202,13 +245,21 @@ async fn save_record(headers:HeaderMap,Json(input):Json<RecordInput>)->Api{
 async fn main(){
  checks().await;
  let cors=CorsLayer::new().allow_origin(HeaderValue::from_static("https://logesh-progress.github.io")).allow_methods([Method::GET,Method::POST]).allow_headers([header::AUTHORIZATION,header::CONTENT_TYPE]);
- let app=Router::new().route("/health",get(health)).route("/api/score",post(score)).route("/api/records",get(records).post(save_record)).route("/api/admin/reports",get(admin)).route("/api/analytics",post(analytics)).route("/api/privacy",get(privacy).post(set_privacy)).layer(cors);
+ let app=Router::new().route("/health",get(health)).route("/api/score",post(score)).route("/api/records",get(records).post(save_record)).route("/api/admin/reports",get(admin)).route("/api/analytics",post(analytics)).route("/api/privacy",get(privacy).post(set_privacy)).layer(axum::extract::DefaultBodyLimit::max(640*1024)).layer(axum::middleware::from_fn(protect)).layer(cors);
  let port=std::env::var("PORT").unwrap_or_else(|_|"10000".into());
  let listener=tokio::net::TcpListener::bind(format!("0.0.0.0:{port}")).await.unwrap();
  axum::serve(listener,app).await.unwrap();
 }
 
 async fn checks(){
+ let now=Instant::now();
+ let mut b=Bucket{remaining:1.0,last:now};
+ assert!(b.take(now,1.0,1.0));
+ assert!(!b.take(now,1.0,1.0));
+ assert!(b.take(now+std::time::Duration::from_secs(1),1.0,1.0));
+ let mut bad=HeaderMap::new();
+ bad.insert(header::AUTHORIZATION,HeaderValue::from_static("Bearer malformed"));
+ assert_eq!(identity(&bad).await.unwrap_err(),StatusCode::UNAUTHORIZED);
  let h=HeaderMap::new();
  assert_eq!(identity(&h).await.unwrap_err(),StatusCode::UNAUTHORIZED);
  assert_eq!(admin(h.clone()).await.unwrap_err(),StatusCode::UNAUTHORIZED);
