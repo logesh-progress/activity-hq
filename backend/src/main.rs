@@ -92,7 +92,7 @@ async fn admin(headers:HeaderMap)->Result<Json<Value>,StatusCode>{
   if f["consent"]["booleanValue"]!=true{continue}
   let mut fields=json!({});
   for key in ["username","daily","weekly","monthly","updatedAt","consent"]{fields[key]=f[key].clone()}
-  docs.push(json!({"fields":fields}));
+  if f["notesConsent"]["booleanValue"]==true{fields["notesConsent"]=f["notesConsent"].clone();fields["notes"]=f["notes"].clone();} docs.push(json!({"fields":fields}));
  }
  Ok(Json(json!({"documents":docs})))
 }
@@ -168,11 +168,23 @@ async fn analytics(headers:HeaderMap,Json(input):Json<AnalyticsInput>)->Api{
 }
 fn pref(uid:&str)->String{format!("users/{uid}/settings/privacy")}
 fn choice(p:&Value)->&str{
- match p["fields"]["choice"]["stringValue"].as_str(){Some("share")=>"share",Some("private")=>"private",_=>"pending"}
+ match p["fields"]["choice"]["stringValue"].as_str(){Some("share_notes")=>"share_notes",Some("share")=>"share",Some("private")=>"private",_=>"pending"}
 }
 fn preference(uid:&str,c:&str,p:&Value)->Value{
  let guard=if p.is_null(){json!({"exists":false})}else{json!({"updateTime":p["updateTime"]})};
  json!({"update":{"name":format!("{ROOT}/{}",pref(uid)),"fields":{"choice":{"stringValue":c},"version":{"integerValue":"1"}}},"updateMask":{"fieldPaths":["choice","version"]},"currentDocument":guard})
+}
+fn shared(c:&str)->bool{matches!(c,"share"|"share_notes")}
+fn note_fields(raw:&Value)->serde_json::Map<String,Value>{
+ let mut out=serde_json::Map::new();
+ for doc in raw["documents"].as_array().into_iter().flatten(){
+  let day=doc["name"].as_str().unwrap_or("").rsplit('/').next().unwrap_or("");
+  if let Some(n)=doc["fields"]["notes"]["stringValue"].as_str(){if date(day).is_ok()&&!n.trim().is_empty(){out.insert(day.to_owned(),json!({"stringValue":n}));}}
+ }out
+}
+fn with_notes(mut r:Value,c:&str,notes:serde_json::Map<String,Value>)->Value{
+ if c=="share_notes"{r["update"]["fields"]["notesConsent"]=json!({"booleanValue":true});r["update"]["fields"]["notes"]=json!({"mapValue":{"fields":notes}});}
+ r
 }
 fn report(uid:&str,user:&str,a:&Value)->Value{
  let metric=|k:&str|json!({"doubleValue":a[k].as_f64().unwrap_or(-1.0)});
@@ -184,7 +196,7 @@ fn report(uid:&str,user:&str,a:&Value)->Value{
 async fn privacy(headers:HeaderMap)->Api{
  let (uid,t,_)=identity(&headers).await?;
  let p=read_one(&t,&pref(&uid)).await?;
- if choice(&p)!="share"{
+ if !shared(choice(&p)){
   let old=read_one(&t,&format!("sharedReports/{uid}")).await?;
   if !old.is_null(){
    if read_one(&t,&pref(&uid)).await?["updateTime"]!=p["updateTime"]{return Err(StatusCode::CONFLICT)}
@@ -204,14 +216,15 @@ async fn set_privacy(headers:HeaderMap,Json(input):Json<PrivacyInput>)->Api{
  let (uid,t,user)=identity(&headers).await?;
  let p=read_one(&t,&pref(&uid)).await?;
  let c=match input.choice.as_str(){
-  "sync" if choice(&p)!="share"=>return Ok(Json(json!({"choice":choice(&p)}))),
-  "share"|"sync"=>"share","pending"=>"pending","private"=>"private",_=>return Err(StatusCode::BAD_REQUEST)
+  "sync" if !shared(choice(&p))=>return Ok(Json(json!({"choice":choice(&p)}))),
+  "sync"=>choice(&p),"share"=>"share","share_notes"=>"share_notes","pending"=>"pending","private"=>"private",_=>return Err(StatusCode::BAD_REQUEST)
  };
- let action=if c=="share"{
+ let action=if shared(c){
   let day=input.today.ok_or(StatusCode::BAD_REQUEST)?;
   date(&day)?;
-  let s=scores(&firestore(&t,&format!("users/{uid}/days")).await?);
-  report(&uid,&user,&summary(&s,&day)?)
+  let raw=firestore(&t,&format!("users/{uid}/days")).await?;
+  let s=scores(&raw);
+  with_notes(report(&uid,&user,&summary(&s,&day)?),c,note_fields(&raw))
  }else{json!({"delete":format!("{ROOT}/sharedReports/{uid}")})};
  commit(&t,vec![preference(&uid,c,&p),action]).await?;
  Ok(Json(json!({"choice":c})))
@@ -230,13 +243,15 @@ async fn save_record(headers:HeaderMap,Json(input):Json<RecordInput>)->Api{
  if input.create_only{write["currentDocument"]=json!({"exists":false})}
  let p=read_one(&t,&pref(&uid)).await?;
  let mut writes=vec![write];
- if choice(&p)=="share"{
+ if shared(choice(&p)){
   let day=input.today.ok_or(StatusCode::BAD_REQUEST)?;
   date(&day)?;
-  let mut s=scores(&firestore(&t,&format!("users/{uid}/days")).await?);
+  let raw=firestore(&t,&format!("users/{uid}/days")).await?;
+  let mut s=scores(&raw);
   s.insert(input.day,percentage);
-  writes.push(preference(&uid,"share",&p));
-  writes.push(report(&uid,&user,&summary(&s,&day)?));
+  let c=choice(&p);let mut notes=note_fields(&raw);if input.notes.trim().is_empty(){notes.remove(&input.day);}else{notes.insert(input.day.clone(),json!({"stringValue":input.notes}));}
+  writes.push(preference(&uid,c,&p));
+  writes.push(with_notes(report(&uid,&user,&summary(&s,&day)?),c,notes));
  }
  commit(&t,writes).await?;
  Ok(Json(json!({"saved":true,"completed":completed,"total":7,"percentage":percentage,"choice":choice(&p)})))
