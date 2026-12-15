@@ -4,7 +4,7 @@ use serde_json::{json,Value};
 use tower_http::cors::CorsLayer;
 #[derive(Deserialize)]
 struct Input { tasks: [bool;7] }
-async fn health()->Json<Value>{Json(json!({"status":"ok","backend":"rust-axum","version":3}))}
+async fn health()->Json<Value>{Json(json!({"status":"ok","backend":"rust-axum","version":3,"revision":"pages-1"}))}
 async fn score(headers:HeaderMap,Json(input):Json<Input>)->Result<Json<Value>,StatusCode>{
  identity(&headers).await?;
  let completed=input.tasks.iter().filter(|&&v|v).count();
@@ -244,7 +244,10 @@ async fn save_record(headers:HeaderMap,Json(input):Json<RecordInput>)->Api{
 #[tokio::main]
 async fn main(){
  checks().await;
- let cors=CorsLayer::new().allow_origin(HeaderValue::from_static("https://logesh-progress.github.io")).allow_methods([Method::GET,Method::POST]).allow_headers([header::AUTHORIZATION,header::CONTENT_TYPE]);
+ let cors=CorsLayer::new().allow_origin([
+  HeaderValue::from_static("https://logesh-progress.github.io"),
+  HeaderValue::from_static("https://activityhq.pages.dev"),
+ ]).allow_methods([Method::GET,Method::POST]).allow_headers([header::AUTHORIZATION,header::CONTENT_TYPE]);
  let app=Router::new().route("/health",get(health)).route("/api/score",post(score)).route("/api/records",get(records).post(save_record)).route("/api/admin/reports",get(admin)).route("/api/analytics",post(analytics)).route("/api/privacy",get(privacy).post(set_privacy)).layer(axum::extract::DefaultBodyLimit::max(640*1024)).layer(axum::middleware::from_fn(protect)).layer(cors);
  let port=std::env::var("PORT").unwrap_or_else(|_|"10000".into());
  let listener=tokio::net::TcpListener::bind(format!("0.0.0.0:{port}")).await.unwrap();
