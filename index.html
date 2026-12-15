@@ -52,15 +52,8 @@ onAuthStateChanged(auth,u=>{
  cloud('Loading private records…');
  $('retryCloud').hidden=false;
  let busy=false,lastSync='',lastRefresh=0;
- const pendingKey='activity-hq-pending-'+u.uid;
- let pending={};try{pending=JSON.parse(sessionStorage.getItem(pendingKey)||'{}')}catch{}
- function retain(day,data){pending[day]=data;try{sessionStorage.setItem(pendingKey,JSON.stringify(pending));return true}catch{return false}}
- function clearPending(day){delete pending[day];try{sessionStorage.setItem(pendingKey,JSON.stringify(pending))}catch{}}
- function restorePending(){const p=pending[$('date').value];if(!p)return;draft=p.tasks.slice();$('notes').value=p.notes; $('tasks').querySelectorAll('input').forEach((c,i)=>c.checked=draft[i]);dirty=true;metrics();$('status').textContent='Unsaved draft recovered. Save to retry.'}
- const rememberDraft=()=>{if(active()&&ready&&$('date').value)retain($('date').value,{tasks:draft.slice(),notes:$('notes').value})};
- $('tasks').addEventListener('change',rememberDraft,{signal:undefined});
- $('notes').addEventListener('input',rememberDraft,{signal:undefined});
- $('date').addEventListener('change',()=>{if(active()&&ready)restorePending()});
+ try{sessionStorage.removeItem('activity-hq-pending-'+u.uid)}catch{}
+
  async function api(path,data){
   if(!active())throw Error('Session ended');
   const token=await Promise.race([u.getIdToken(),new Promise((_,reject)=>setTimeout(()=>reject(Error('Authentication timed out')),15000))]);
@@ -98,7 +91,7 @@ onAuthStateChanged(auth,u=>{
   if(!active())return;
   records=Object.fromEntries(r.documents.map(decode));ready=true;
   $('migrate').hidden=!Object.keys(localRecords()).length;
-  if(!dirty){render();restorePending()}else metrics();
+  if(!dirty){render()}else metrics();
   let p;try{const outcome=await privacyRequest;if(outcome.error)throw outcome.error;p=outcome.value}catch(e){if(active()){$('shareStatus').textContent='Privacy sync failed: '+e.message;cloud('Records loaded · privacy sync pending: '+e.message);$('retryCloud').hidden=false;lastRefresh=Date.now()}return}
   if(!active())return;
   // Dashboard already computes metrics from the loaded records.
@@ -126,7 +119,6 @@ onAuthStateChanged(auth,u=>{
  $('save').onclick=()=>run(async()=>{
   const day=$('date').value, rev=revision, data={tasks:draft.slice(),notes:$('notes').value};
   if(!ready||!day)return;
-  retain(day,data);
   $('status').textContent='Saving to cloud…';
   const result=await api('records',{day,...data,today:todayKey()});
   if(result.saved!==true)throw Error('Save not acknowledged');
@@ -135,7 +127,6 @@ onAuthStateChanged(auth,u=>{
   if(!persisted||JSON.stringify(persisted.tasks)!==JSON.stringify(data.tasks)||persisted.notes!==data.notes)throw Error('Cloud read-back did not match. Retry saving.');
   if(!active())return;
   records[day]=data;metricRequest++;
-  if(rev===revision||JSON.stringify(pending[day])===JSON.stringify(data))clearPending(day);
   if(result.choice&&decision!==result.choice)setChoice(result.choice);
   if(rev===revision){dirty=false;$('status').textContent='Saved to cloud · '+fmt(result.percentage)}
   metrics();
