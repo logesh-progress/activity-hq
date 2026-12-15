@@ -36,13 +36,22 @@ async fn firestore(token:&str,path:&str)->Result<Value,StatusCode>{
  Ok(json!({"documents":docs}))
 }
 async fn records(headers:HeaderMap)->Result<Json<Value>,StatusCode>{
- let (uid,token)=identity(&headers).await?;
+ let (uid,token,_)=identity(&headers).await?;
  Ok(Json(firestore(&token,&format!("users/{uid}/days")).await?))
 }
 async fn admin(headers:HeaderMap)->Result<Json<Value>,StatusCode>{
- let (uid,token)=identity(&headers).await?;
+ let (uid,token,_)=identity(&headers).await?;
  if uid!="zrQLT0w3qQTRJ2vDdhv9yrg6STE3"{return Err(StatusCode::FORBIDDEN)}
- Ok(Json(firestore(&token,"sharedReports").await?))
+ let raw=firestore(&token,"sharedReports").await?;
+ let mut docs=Vec::new();
+ for d in raw["documents"].as_array().into_iter().flatten(){
+  let f=&d["fields"];
+  if f["consent"]["booleanValue"]!=true{continue}
+  let mut fields=json!({});
+  for key in ["username","daily","weekly","monthly","updatedAt","consent"]{fields[key]=f[key].clone()}
+  docs.push(json!({"fields":fields}));
+ }
+ Ok(Json(json!({"documents":docs})))
 }
 
 
@@ -135,6 +144,7 @@ async fn privacy(headers:HeaderMap)->Api{
  if choice(&p)!="share"{
   let old=read_one(&t,&format!("sharedReports/{uid}")).await?;
   if !old.is_null(){
+   if read_one(&t,&pref(&uid)).await?["updateTime"]!=p["updateTime"]{return Err(StatusCode::CONFLICT)}
    if p.is_null()&&old["fields"]["consent"]["booleanValue"]==true{
     commit(&t,vec![preference(&uid,"share",&p)]).await?;
     return Ok(Json(json!({"choice":"share"})))
