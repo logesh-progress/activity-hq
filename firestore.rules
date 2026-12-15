@@ -1,0 +1,61 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function owner(uid) {
+      return request.auth != null && request.auth.uid == uid;
+    }
+    function admin() {
+      return owner('zrQLT0w3qQTRJ2vDdhv9yrg6STE3');
+    }
+    function validDay(day, d) {
+      let t = d.tasks;
+      return day.matches('[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])')
+        && t is list && t.size() == 7
+        && t[0] is bool && t[1] is bool && t[2] is bool
+        && t[3] is bool && t[4] is bool && t[5] is bool && t[6] is bool
+        && d.notes is string && d.notes.toUtf8().size() <= 100000;
+    }
+    function validPreference(uid, d) {
+      let report = /databases/$(database)/documents/sharedReports/$(uid);
+      return d.version is int && d.version == 1
+        && d.choice in ['private', 'pending', 'share']
+        && (d.choice == 'share' || !existsAfter(report));
+    }
+    function metric(n) {
+      return n is number && (n == -1 || (n >= 0 && n <= 100));
+    }
+    match /users/{uid}/days/{day} {
+      allow read: if owner(uid);
+      allow create: if owner(uid) && validDay(day, request.resource.data)
+        && request.resource.data.keys().hasOnly(['tasks', 'notes']);
+      // Preserve any historical metadata without letting clients change it.
+      allow update: if owner(uid) && validDay(day, request.resource.data)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['tasks', 'notes']);
+      allow delete: if owner(uid);
+    }
+    match /users/{uid}/settings/privacy {
+      allow get: if owner(uid);
+      allow create: if owner(uid) && validPreference(uid, request.resource.data)
+        && request.resource.data.keys().hasOnly(['choice', 'version']);
+      allow update: if owner(uid) && validPreference(uid, request.resource.data)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['choice', 'version']);
+    }
+    match /sharedReports/{uid} {
+      allow get: if owner(uid) || admin();
+      allow list: if admin();
+      allow delete: if owner(uid);
+      allow create, update: if owner(uid)
+        && request.resource.data.keys().hasOnly([
+          'username', 'consent', 'daily', 'weekly', 'monthly', 'updatedAt'
+        ])
+        && request.resource.data.consent == true
+        && request.resource.data.username is string
+        && request.resource.data.username.size() <= 1024
+        && metric(request.resource.data.daily)
+        && metric(request.resource.data.weekly)
+        && metric(request.resource.data.monthly)
+        && request.resource.data.updatedAt == request.time
+        && getAfter(/databases/$(database)/documents/users/$(uid)/settings/privacy).data.choice == 'share';
+    }
+  }
+}
