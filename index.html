@@ -51,6 +51,15 @@ onAuthStateChanged(auth,u=>{
  if(!u){$('save').onclick=localSave;cloud('Signed out · local storage');return}
  cloud('Loading private records…');
  let busy=false,lastSync='',lastRefresh=0;
+ const pendingKey='activity-hq-pending-'+u.uid;
+ let pending={};try{pending=JSON.parse(sessionStorage.getItem(pendingKey)||'{}')}catch{}
+ function retain(day,data){pending[day]=data;try{sessionStorage.setItem(pendingKey,JSON.stringify(pending));return true}catch{return false}}
+ function clearPending(day){delete pending[day];try{sessionStorage.setItem(pendingKey,JSON.stringify(pending))}catch{}}
+ function restorePending(){const p=pending[$('date').value];if(!p)return;draft=p.tasks.slice();$('notes').value=p.notes; $('tasks').querySelectorAll('input').forEach((c,i)=>c.checked=draft[i]);dirty=true;metrics();$('status').textContent='Unsaved draft recovered. Save to retry.'}
+ const rememberDraft=()=>{if(active()&&ready&&$('date').value)retain($('date').value,{tasks:draft.slice(),notes:$('notes').value})};
+ $('tasks').addEventListener('change',rememberDraft,{signal:undefined});
+ $('notes').addEventListener('input',rememberDraft,{signal:undefined});
+ $('date').addEventListener('change',()=>{if(active()&&ready)restorePending()});
  async function api(path,data){
   if(!active())throw Error('Session ended');
   const token=await u.getIdToken();
@@ -67,7 +76,7 @@ onAuthStateChanged(auth,u=>{
   if(!active()||busy)return;
   busy=shareBusy=true;shareButtons();$('save').disabled=$('migrate').disabled=true;
   try{await fn()}catch(e){if(active())fail(e)}
-  finally{if(active()){busy=shareBusy=false;shareButtons();$('save').disabled=!ready;$('migrate').disabled=false}}
+  finally{if(active()){busy=shareBusy=false;$('save').disabled=!ready;$('migrate').disabled=false;shareButtons()}}
  }
  let metricRequest=0;
  checkMetrics=async()=>{
@@ -83,11 +92,13 @@ onAuthStateChanged(auth,u=>{
   }catch{/* The existing dashboard computes the same metrics from saved records. */}
  };
  async function load(){
-  const [p,r]=await Promise.all([api('privacy'),api('records')]);
+  const r=await api('records');
   if(!active())return;
   records=Object.fromEntries(r.documents.map(decode));ready=true;
   $('migrate').hidden=!Object.keys(localRecords()).length;
-  if(!dirty)render();else metrics();
+  if(!dirty){render();restorePending()}else metrics();
+  let p;try{p=await api('privacy')}catch(e){if(active()){$('shareStatus').textContent='Privacy sync failed: '+e.message;cloud('Records loaded · privacy sync pending');lastRefresh=Date.now()}return}
+  if(!active())return;
   if(!lastRefresh)checkMetrics();
   if(!shareLoaded||!lastRefresh||decision!==(p.choice==='pending'?null:p.choice))setChoice(p.choice);
   cloud('Signed in · cloud connected');lastRefresh=Date.now();
@@ -98,7 +109,7 @@ onAuthStateChanged(auth,u=>{
    }catch(e){if(active())$('shareStatus').textContent='Report sync failed. Retry by reopening the site. '+e.message}
   }
  }
- refresh=()=>run(load,e=>cloud('Cloud refresh failed. Refocus to retry. '+e.message));
+ refresh=()=>{if(dirty||busy)return;return run(load,e=>cloud('Cloud refresh failed. Refocus to retry. '+e.message))};
  const timer=setInterval(()=>{if(!active())clearInterval(timer);else if(!document.hidden&&Date.now()-lastRefresh>=60000)refresh()},60000);
  async function choose(choice){
   if(!ready||!shareLoaded)return;
@@ -112,13 +123,20 @@ onAuthStateChanged(auth,u=>{
  $('save').onclick=()=>run(async()=>{
   const day=$('date').value, rev=revision, data={tasks:draft.slice(),notes:$('notes').value};
   if(!ready||!day)return;
+  retain(day,data);
+  $('status').textContent='Saving to cloud…';
   const result=await api('records',{day,...data,today:todayKey()});
+  if(result.saved!==true)throw Error('Save not acknowledged');
+  const check=await api('records');
+  const persisted=Object.fromEntries(check.documents.map(decode))[day];
+  if(!persisted||JSON.stringify(persisted.tasks)!==JSON.stringify(data.tasks)||persisted.notes!==data.notes)throw Error('Cloud read-back did not match. Retry saving.');
   if(!active())return;
   records[day]=data;metricRequest++;
+  if(rev===revision||JSON.stringify(pending[day])===JSON.stringify(data))clearPending(day);
   if(result.choice&&decision!==result.choice)setChoice(result.choice);
   if(rev===revision){dirty=false;$('status').textContent='Saved to cloud · '+fmt(result.percentage)}
   metrics();
- },e=>$('status').textContent='Save unconfirmed. '+e.message);
+ },e=>$('status').textContent='Save unconfirmed. Retry. '+e.message);
  $('migrate').onclick=()=>run(async()=>{
   if(!ready||!confirm('Import local records into this Google account? Existing cloud dates will be skipped.'))return;
   for(const [day,{tasks,notes}] of Object.entries(localRecords())){
